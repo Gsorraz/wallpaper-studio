@@ -26,21 +26,26 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon,
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QGuiApplication, QIcon,
                            QImage, QImageReader, QKeySequence, QPainter, QPainterPath,
                            QPen, QPixmap, QTransform, QFontDatabase, QFontMetrics)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QDialog,
+                               QDialogButtonBox, QGridLayout,
                                QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
-                               QSizePolicy, QSlider, QSplitter, QStatusBar, QSystemTrayIcon,
+                               QSizePolicy, QSlider, QSplitter, QStackedWidget, QStatusBar,
+                               QSystemTrayIcon,
                                QToolButton, QVBoxLayout, QWidget)
+
+import animado
 
 IS_WIN = sys.platform == "win32"
 APP_NAME = "Wallpaper Studio"
+APP_VERSAO = "1.6.0"      # maior.menor.correção — aumente a cada .exe novo (regra do CLAUDE.md)
 DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "WallpaperStudio"
 CONFIG_FILE = DATA_DIR / "config.json"
-IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tif", ".tiff", ".jfif")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tif", ".tiff", ".jfif") + animado.VIDEO_EXT
 ACCENT = "#0a84ff"        # azul do sistema (Apple, tema escuro)
 ICON_NAME = "wallpaper_engine_macos_bigsur_icon_189566.ico"
 
@@ -87,6 +92,8 @@ def with_icon(btn, code: str, color: str = "#f5f5f7"):
         return False
     btn.setIcon(ic)
     btn.setIconSize(QSize(16, 16))
+    if isinstance(btn, QPushButton) and btn.text():
+        btn.setText("  " + btn.text())     # respiro entre o ícone e o texto
     return True
 
 # (chave interna, rótulo igual ao do Windows, dica)
@@ -195,6 +202,8 @@ class Monitor:
     hz: int = 0
     primary: bool = False
     scale_pct: int = 100
+    edid_id: str = ""                 # ex.: GSM7768 (vem do DeviceID do Windows)
+    size_mm: tuple = (0, 0)           # tamanho físico lido do EDID (0, 0 = desconhecido)
     qscreen: object = field(default=None, repr=False, compare=False)
 
 
@@ -279,6 +288,10 @@ def _detect_windows() -> list[Monitor]:
         dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
         if user32.EnumDisplayDevicesW(dev, 0, ctypes.byref(dd), 0) and dd.DeviceString:
             name = dd.DeviceString
+        eid = ""
+        partes = dd.DeviceID.split("\\")
+        if len(partes) > 1 and partes[0].upper() == "MONITOR":
+            eid = partes[1]
         scale = 100
         if shcore:
             dx, dy = wintypes.UINT(), wintypes.UINT()
@@ -287,7 +300,7 @@ def _detect_windows() -> list[Monitor]:
                     scale = round(dx.value / 96 * 100)
             except Exception:
                 pass
-        out.append(Monitor(0, dev, name, x, y, w, hh, hz, bool(mi.dwFlags & 1), scale))
+        out.append(Monitor(0, dev, name, x, y, w, hh, hz, bool(mi.dwFlags & 1), scale, edid_id=eid))
     return out
 
 
@@ -342,6 +355,8 @@ def detect_monitors() -> list[Monitor]:
     if not mons:
         mons = _detect_qt()
     mons.sort(key=lambda m: _device_order(m.device))
+    for m in mons:
+        m.size_mm = edid_size_mm(m.edid_id)
     for i, m in enumerate(mons, 1):
         m.index = i
     _attach_qt_screens(mons)
@@ -361,6 +376,9 @@ def virtual_bbox(mons: list[Monitor]) -> tuple[int, int, int, int]:
 # ════════════════════════════════════════════════════════════════════════════
 #  Imagens
 # ════════════════════════════════════════════════════════════════════════════
+_VIDEO_FRAMES: dict[str, QImage] = {}      # primeiro quadro de cada vídeo (decodificar custa)
+
+
 class ImageStore:
     PREVIEW_MAX = 1800
 
@@ -372,6 +390,14 @@ class ImageStore:
     def _read(path: str) -> QImage:
         if not path or not os.path.isfile(path):
             return QImage()
+        if animado.is_video(path):
+            img = _VIDEO_FRAMES.get(path)
+            if img is None:
+                img = animado.first_frame(path)
+                if img is None:
+                    return QImage()
+                _VIDEO_FRAMES[path] = img
+            return img
         r = QImageReader(path)
         r.setAutoTransform(True)        # respeita rotação EXIF de fotos de celular
         return r.read()
@@ -412,6 +438,7 @@ class ImageStore:
 
     def forget(self, path: str):
         self._prev.pop(path, None)
+        _VIDEO_FRAMES.pop(path, None)
         for k in [k for k in self._thumbs if k.startswith(path + "|")]:
             self._thumbs.pop(k)
 
@@ -539,7 +566,178 @@ def paint_span_part(p: QPainter, cfg: WallCfg, adj: SpanAdj, img: QImage | None,
     p.restore()
 
 
-def build_composite(mons, cfgs, span_mode, span_cfg, store: ImageStore, span_adj=None) -> QImage:
+# ════════════════════════════════════════════════════════════════════════════
+#  Tamanho real das telas (modo estendido "como fica de verdade")
+# ════════════════════════════════════════════════════════════════════════════
+@dataclass
+class PhysCfg:
+    """Uma tela no mundo real: diagonal e posição do canto superior esquerdo, em cm."""
+    diag_in: float = 0.0      # polegadas (0 = desconhecido)
+    x_cm: float = 0.0
+    y_cm: float = 0.0
+
+    def key(self) -> tuple:
+        return (self.diag_in, self.x_cm, self.y_cm)
+
+    @staticmethod
+    def from_dict(d: dict) -> "PhysCfg":
+        out = PhysCfg()
+        if not isinstance(d, dict):
+            return out
+        for name, lo, hi in (("diag_in", 0, 200), ("x_cm", -1000, 1000), ("y_cm", -1000, 1000)):
+            v = d.get(name)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                setattr(out, name, float(max(lo, min(hi, v))))
+        return out
+
+
+def parse_edid_size_mm(edid: bytes) -> tuple[int, int]:
+    """Tamanho da imagem (mm) do EDID: 1º descritor de timing (mm, preciso) ou bytes 21/22 (cm)."""
+    if len(edid) < 128:
+        return 0, 0
+    if edid[54] or edid[55]:
+        w = edid[66] | ((edid[68] >> 4) << 8)
+        h = edid[67] | ((edid[68] & 0x0F) << 8)
+        if w and h:
+            return w, h
+    w, h = edid[21] * 10, edid[22] * 10
+    return (w, h) if w and h else (0, 0)
+
+
+def edid_size_mm(eid: str) -> tuple[int, int]:
+    """Lê do registro (só leitura) o tamanho físico da tela com este id; (0, 0) se não achar."""
+    if not (IS_WIN and eid):
+        return 0, 0
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Enum\DISPLAY\{eid}") as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                try:
+                    with winreg.OpenKey(k, winreg.EnumKey(k, i) + r"\Device Parameters") as kp:
+                        r = parse_edid_size_mm(bytes(winreg.QueryValueEx(kp, "EDID")[0]))
+                except OSError:
+                    continue
+                if r != (0, 0):
+                    return r
+    except OSError:
+        pass
+    return 0, 0
+
+
+def phys_size_cm(m: "Monitor", p: PhysCfg) -> tuple[float, float]:
+    """Largura e altura reais (cm) a partir da diagonal e da resolução (proporção dos pixels)."""
+    hip = math.hypot(m.w, m.h)
+    if hip <= 0:
+        return 0.0, 0.0
+    k = p.diag_in * 2.54 / hip
+    return m.w * k, m.h * k
+
+
+def phys_defaults(mons) -> dict:
+    """Valores iniciais: diagonal do EDID (ou estimada) e posição seguindo a disposição do Windows."""
+    out: dict = {}
+    for m in mons:
+        wmm, hmm = m.size_mm
+        if wmm > 0 and hmm > 0:
+            diag = math.hypot(wmm, hmm) / 25.4
+        else:       # sem EDID: chute pela escala do Windows (100% = 96 ppi)
+            diag = math.hypot(m.w, m.h) / (96.0 * max(100, m.scale_pct) / 100.0)
+        out[m.device] = PhysCfg(round(diag, 1), 0.0, 0.0)
+    if not mons:
+        return out
+    ref = next((m for m in mons if m.primary), mons[0])
+    rw, rh = phys_size_cm(ref, out[ref.device])
+    if rw <= 0 or rh <= 0:         # tela principal sem pixels: sem como posicionar
+        return out
+    d_ref = ref.w / rw
+    for m in mons:
+        if m is ref:
+            continue
+        w, h = phys_size_cm(m, out[m.device])
+        if w <= 0 or h <= 0:
+            continue
+        if m.x >= ref.x + ref.w:
+            x = rw + (m.x - ref.x - ref.w) / d_ref
+        elif m.x + m.w <= ref.x:
+            x = -w - (ref.x - m.x - m.w) / d_ref
+        else:
+            x = (m.x - ref.x) / d_ref
+        if m.y >= ref.y + ref.h:
+            y = rh + (m.y - ref.y - ref.h) / d_ref
+        elif m.y + m.h <= ref.y:
+            y = -h - (ref.y - m.y - m.h) / d_ref
+        else:
+            y = (m.y - ref.y) / d_ref
+        out[m.device].x_cm, out[m.device].y_cm = x, y
+    return out
+
+
+def span_layout(mons, phys):
+    """
+    Modo "tamanho real": a imagem fica num PLANO medido em cm e cada tela mostra a janela do plano
+    que ela ocupa na vida real. Devolve (retângulo do plano, {device: (parte do plano, transformação
+    plano → pixels da tela)}) ou None se faltar dado de alguma tela.
+    A unidade do plano é "pixel da tela mais densa" (nada é reduzido).
+    """
+    itens = []
+    for m in mons:
+        p = (phys or {}).get(m.device)
+        if p is None or p.diag_in <= 0:
+            return None
+        w, h = phys_size_cm(m, p)
+        if w <= 0 or h <= 0:
+            return None
+        itens.append((m, p, w, h, m.w / w))
+    if not itens:
+        return None
+    x0 = min(p.x_cm for _, p, _, _, _ in itens)
+    y0 = min(p.y_cm for _, p, _, _, _ in itens)
+    x1 = max(p.x_cm + w for _, p, w, _, _ in itens)
+    y1 = max(p.y_cm + h for _, p, _, h, _ in itens)
+    s0 = max(d for *_, d in itens)
+    plane = QRectF(0, 0, (x1 - x0) * s0, (y1 - y0) * s0)
+    parts = {}
+    for m, p, w, h, d in itens:
+        part = QRectF((p.x_cm - x0) * s0, (p.y_cm - y0) * s0, w * s0, h * s0)
+        f = d / s0
+        parts[m.device] = (part, QTransform.fromTranslate(-part.x(), -part.y()) * QTransform.fromScale(f, f))
+    return plane, parts
+
+
+def span_overlaps(mons, phys, adj, limite: float = 0.3) -> list:
+    """
+    Modo estendido: pares de telas (índice, índice) que estão mostrando quase a mesma parte da imagem
+    (por escala/posição individual muito afastadas). É isso que parece "uma cópia da imagem".
+    """
+    lay = span_layout(mons, phys) if phys else None
+    if lay is not None:
+        rects = {m.device: lay[1][m.device][0] for m in mons}
+    else:
+        minx, miny, _, _ = virtual_bbox(mons)
+        rects = {m.device: QRectF(m.x - minx, m.y - miny, m.w, m.h) for m in mons}
+    reg = {}
+    for m in mons:
+        r = rects[m.device]
+        a = (adj or {}).get(m.device) or SpanAdj()
+        sc = max(a.scale, 1) / 100.0
+        w, h = r.width() / sc, r.height() / sc
+        cx = r.center().x() - a.offset_x / 100.0 * r.width() / sc
+        cy = r.center().y() - a.offset_y / 100.0 * r.height() / sc
+        reg[m.device] = QRectF(cx - w / 2, cy - h / 2, w, h)
+    out = []
+    for i in range(len(mons)):
+        for j in range(i + 1, len(mons)):
+            ra, rb = reg[mons[i].device], reg[mons[j].device]
+            inter = ra.intersected(rb)
+            if inter.isEmpty():
+                continue
+            menor = min(ra.width() * ra.height(), rb.width() * rb.height())
+            if menor > 0 and inter.width() * inter.height() / menor > limite:
+                out.append((mons[i].index, mons[j].index))
+    return out
+
+
+def build_composite(mons, cfgs, span_mode, span_cfg, store: ImageStore, span_adj=None, phys=None) -> QImage:
     """Imagem única do tamanho da área de trabalho virtual (pixels físicos)."""
     minx, miny, bw, bh = virtual_bbox(mons)
     out = QImage(bw, bh, QImage.Format.Format_RGB32)
@@ -557,6 +755,16 @@ def build_composite(mons, cfgs, span_mode, span_cfg, store: ImageStore, span_adj
         iw, ih = (img.width(), img.height()) if img else (0, 0)
         for m in mons:
             adj = (span_adj or {}).get(m.device) or SpanAdj()
+            lay = span_layout(mons, phys) if phys else None
+            if lay is not None:        # tamanho real: cada tela mostra a sua janela do plano em cm
+                plane, parts = lay
+                part, tf = parts[m.device]
+                p.save()
+                p.translate(m.x - minx, m.y - miny)
+                p.setTransform(tf, True)
+                paint_span_part(p, span_cfg, adj, img, iw, ih, plane, part, 1.0)
+                p.restore()
+                continue
             paint_span_part(p, span_cfg, adj, img, iw, ih, QRectF(0, 0, bw, bh),
                             QRectF(m.x - minx, m.y - miny, m.w, m.h), 1.0)
     else:
@@ -592,11 +800,51 @@ def _fit_bold(btn: QPushButton):
     btn.setMinimumWidth(QFontMetrics(f).horizontalAdvance(btn.text()) + 40)
 
 
+class NoWheelSlider(QSlider):
+    """Só reage à roda do mouse se estiver com foco; senão a roda rola o painel."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
+class NoWheelSpin(QDoubleSpinBox):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
+class NoWheelCombo(QComboBox):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
 class SliderRow(QWidget):
     valueChanged = Signal(float)
 
     def __init__(self, label, lo, hi, default=0.0, suffix="", decimals=0, step=1.0):
         super().__init__()
+        self.setObjectName("pageBody")      # mesmo fundo do painel (senão aparece uma faixa mais escura)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.default = default
         self._mult = 10 ** decimals
         v = QVBoxLayout(self)
@@ -607,7 +855,7 @@ class SliderRow(QWidget):
         lab.setObjectName("rowLabel")
         lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # nunca alarga o painel
         lab.setToolTip(label)
-        self.spin = QDoubleSpinBox()
+        self.spin = NoWheelSpin()
         self.spin.setRange(lo, hi)
         self.spin.setDecimals(decimals)
         self.spin.setSingleStep(step)
@@ -623,7 +871,7 @@ class SliderRow(QWidget):
         top.addWidget(lab, 1)
         top.addWidget(self.spin)
         top.addWidget(rst)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider = NoWheelSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(int(lo * self._mult), int(hi * self._mult))
         v.addLayout(top)
         v.addWidget(self.slider)
@@ -657,6 +905,172 @@ class SliderRow(QWidget):
             self.valueChanged.emit(self.spin.value())
 
 
+class ThumbView(QWidget):
+    """Miniatura da imagem. Desenha sozinha: não tem tamanho próprio, então nunca alarga o painel."""
+
+    def __init__(self):
+        super().__init__()
+        self._pm: QPixmap | None = None
+        self.setFixedHeight(150)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(1)
+
+    def setPixmap(self, pm: QPixmap):
+        self._pm = pm
+        self.update()
+
+    def minimumSizeHint(self):
+        return QSize(1, 150)
+
+    def sizeHint(self):
+        return QSize(1, 150)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        p.setClipPath(path)
+        if self._pm is not None:
+            p.drawPixmap(self.rect(), self._pm)
+        p.setClipping(False)
+        p.setPen(QPen(QColor("#38383a"), 1))
+        p.drawPath(path)
+
+
+class PhysPreview(QWidget):
+    """Desenho em escala das telas na posição real (cm)."""
+
+    def __init__(self):
+        super().__init__()
+        self.rects: list = []            # (rótulo, x, y, w, h) em cm
+        self.setMinimumHeight(190)
+
+    def set_rects(self, rects):
+        self.rects = rects
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor("#161618"))
+        if not self.rects:
+            return
+        x0 = min(r[1] for r in self.rects)
+        y0 = min(r[2] for r in self.rects)
+        x1 = max(r[1] + r[3] for r in self.rects)
+        y1 = max(r[2] + r[4] for r in self.rects)
+        sc = min((self.width() - 24) / max(1e-6, x1 - x0), (self.height() - 24) / max(1e-6, y1 - y0))
+        ox = (self.width() - (x1 - x0) * sc) / 2 - x0 * sc
+        oy = (self.height() - (y1 - y0) * sc) / 2 - y0 * sc
+        f = QFont(self.font())
+        f.setPointSizeF(9)
+        f.setBold(True)
+        p.setFont(f)
+        for label, x, y, w, h in self.rects:
+            rc = QRectF(ox + x * sc, oy + y * sc, w * sc, h * sc)
+            p.setPen(QPen(QColor(ACCENT), 1.6))
+            p.setBrush(QColor("#2c2c2e"))
+            p.drawRoundedRect(rc, 5, 5)
+            p.setPen(QColor("#f5f5f7"))
+            p.drawText(rc, Qt.AlignmentFlag.AlignCenter, label)
+
+
+class PhysicalDialog(QDialog):
+    """Pergunta o tamanho (diagonal) e a posição real de cada tela; a resolução vem do Windows."""
+
+    def __init__(self, mons, phys, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Tamanho real das telas")
+        self.setMinimumWidth(640)
+        self.mons = list(mons)
+        v = QVBoxLayout(self)
+        v.setSpacing(10)
+        intro = QLabel("Informe a <b>diagonal</b> de cada tela e <b>onde ela fica na vida real</b>. "
+                       "A resolução o Windows já informa. Com isso o app calcula como a imagem realmente "
+                       "aparece: do mesmo tamanho, em centímetros, em todas as telas.<br>"
+                       "Posição = canto superior esquerdo da tela, medido a partir do canto superior "
+                       "esquerdo da primeira (cm; negativo = à esquerda/acima).")
+        intro.setWordWrap(True)
+        intro.setObjectName("muted")
+        v.addWidget(intro)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        for c, t in enumerate(("Tela", "Diagonal", "Tamanho real", "Posição X (cm)", "Posição Y (cm)")):
+            lab = QLabel(t)
+            lab.setObjectName("rowLabel")
+            grid.addWidget(lab, 0, c)
+        self.rows: dict = {}
+        for r, m in enumerate(self.mons, 1):
+            p = phys.get(m.device) or PhysCfg()
+            nome = QLabel(f"Tela {m.index}\n{m.w}×{m.h}")
+            nome.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            diag = QDoubleSpinBox()
+            diag.setRange(3, 200)
+            diag.setDecimals(1)
+            diag.setSingleStep(0.1)
+            diag.setSuffix(" pol")
+            diag.setValue(p.diag_in if p.diag_in > 0 else 24.0)
+            info = QLabel("")
+            info.setObjectName("muted")
+            sx, sy = QDoubleSpinBox(), QDoubleSpinBox()
+            for sp, val in ((sx, p.x_cm), (sy, p.y_cm)):
+                sp.setRange(-1000, 1000)
+                sp.setDecimals(2)
+                sp.setSingleStep(0.5)
+                sp.setSuffix(" cm")
+                sp.setValue(val)
+            for c, w in enumerate((nome, diag, info, sx, sy)):
+                grid.addWidget(w, r, c)
+            self.rows[m.device] = (diag, sx, sy, info)
+            for sp in (diag, sx, sy):
+                sp.valueChanged.connect(self._refresh)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(2, 1)
+        v.addLayout(grid)
+        self.preview = PhysPreview()
+        v.addWidget(self.preview)
+        bar = QHBoxLayout()
+        self.btn_edid = QPushButton("Ler do monitor")
+        self.btn_edid.setToolTip("Preenche de novo com o tamanho que o monitor informa ao Windows (EDID) "
+                                 "e a posição da disposição do Windows")
+        self.btn_edid.clicked.connect(self._reset)
+        bar.addWidget(self.btn_edid)
+        bar.addStretch(1)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Usar")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        bar.addWidget(self.buttons)
+        v.addLayout(bar)
+        self._refresh()
+
+    def _reset(self):
+        defs = phys_defaults(self.mons)
+        for m in self.mons:
+            diag, sx, sy, _ = self.rows[m.device]
+            d = defs[m.device]
+            diag.setValue(d.diag_in)
+            sx.setValue(d.x_cm)
+            sy.setValue(d.y_cm)
+
+    def result_phys(self) -> dict:
+        return {m.device: PhysCfg(float(self.rows[m.device][0].value()), float(self.rows[m.device][1].value()),
+                                  float(self.rows[m.device][2].value())) for m in self.mons}
+
+    def _refresh(self, *_):
+        ph = self.result_phys()
+        rects = []
+        for m in self.mons:
+            p = ph[m.device]
+            w, h = phys_size_cm(m, p)
+            self.rows[m.device][3].setText(f"{w:.1f} × {h:.1f} cm · {m.w / w:.0f} px/cm")
+            rects.append((str(m.index), p.x_cm, p.y_cm, w, h))
+        self.preview.set_rects(rects)
+
+
 class PropertiesPanel(QWidget):
     changed = Signal()
     choose_image = Signal()
@@ -664,12 +1078,18 @@ class PropertiesPanel(QWidget):
     copy_to_all = Signal()
     reset_adjust = Signal()
     recent_picked = Signal(str)
+    physical_toggled = Signal(bool)
+    physical_edit = Signal()
+    screen_picked = Signal(int)
+    reset_all_adj = Signal()
+    lock_off = Signal()
 
     def __init__(self, store: ImageStore):
         super().__init__()
         self.store = store
         self.cfg: WallCfg | None = None
         self.setObjectName("panel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(10)
@@ -683,71 +1103,75 @@ class PropertiesPanel(QWidget):
         v.addWidget(self.title)
         v.addWidget(self.subtitle)
 
-        # — imagem
-        v.addWidget(self._section("Imagem"))
-        self.thumb = QLabel()
-        self.thumb.setObjectName("thumb")
-        self.thumb.setFixedHeight(150)
-        self.thumb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.thumb.setMinimumWidth(1)
-        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        v.addWidget(self.thumb)
+        # — abas: cabeçalho e abas ficam fixos; só o conteúdo de cada aba rola
+        self.stack = QStackedWidget()
+        self.tab_btns: list[QPushButton] = []
+        tabs = QHBoxLayout()
+        tabs.setSpacing(0)
+        grp = QButtonGroup(self)
+        for i, (txt, obj) in enumerate((("Imagem", "segL"), ("Ajuste", "segM"), ("Atalhos", "segR"))):
+            tb = QPushButton(txt)
+            tb.setCheckable(True)
+            tb.setObjectName(obj)
+            tb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            tb.setMinimumWidth(0)
+            grp.addButton(tb)
+            tabs.addWidget(tb, 1)
+            tb.clicked.connect(lambda _=False, n=i: self.set_tab(n))
+            self.tab_btns.append(tb)
+        v.addLayout(tabs)
+        v.addWidget(self.stack, 1)
+
+        def page() -> QVBoxLayout:
+            sc = QScrollArea()
+            sc.setObjectName("pageScroll")
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.Shape.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            body = QWidget()
+            body.setObjectName("pageBody")
+            lay = QVBoxLayout(body)
+            lay.setContentsMargins(0, 4, 8, 12)
+            lay.setSpacing(10)
+            sc.setWidget(body)
+            self.stack.addWidget(sc)
+            return lay
+
+        # ═══ aba 1: Imagem ═══
+        v1 = page()
+        v1.addWidget(self._section("Imagem"))
+        self.thumb = ThumbView()
+        v1.addWidget(self.thumb)
         self.img_name = QLabel("")
         self.img_name.setObjectName("muted")
         self.img_name.setWordWrap(True)
-        v.addWidget(self.img_name)
-        row = QHBoxLayout()
-        b1 = QPushButton("Escolher imagem…")
-        with_icon(b1, "", "#ffffff")
+        v1.addWidget(self.img_name)
+        row = QVBoxLayout()       # empilhados: lado a lado não cabem na coluna do painel
+        row.setSpacing(6)
+        b1 = QPushButton("Imagem ou vídeo…")
+        with_icon(b1, "\uE91B", "#ffffff")
         b1.setObjectName("accent")
         _fit_bold(b1)
         b1.clicked.connect(self.choose_image)
         b2 = QPushButton("Cor sólida")
-        with_icon(b2, "")
+        with_icon(b2, "\uE790")
         b2.setToolTip("Remove a imagem e deixa só a cor de fundo")
         b2.clicked.connect(self.remove_image)
-        row.addWidget(b1, 1)
+        row.addWidget(b1)
         row.addWidget(b2)
-        v.addLayout(row)
+        v1.addLayout(row)
 
-        # — ajuste da parte desta tela (só no modo estendido)
-        self.adj: SpanAdj | None = None
-        self.adj_box = QWidget()
-        av = QVBoxLayout(self.adj_box)
-        av.setContentsMargins(0, 0, 0, 0)
-        av.setSpacing(6)
-        self.adj_section = self._section("Ajuste só desta tela")
-        av.addWidget(self.adj_section)
-        self.adj_tip = QLabel("Move ou amplia apenas o pedaço da imagem que aparece nesta tela, "
-                              "sem mexer nas outras. Clique numa tela e use Alt + arrastar / Alt + roda.")
-        self.adj_tip.setObjectName("muted")
-        self.adj_tip.setWordWrap(True)
-        av.addWidget(self.adj_tip)
-        self.a_x = SliderRow("Posição horizontal", -200, 200, 0, " %", 1, 0.5)
-        self.a_y = SliderRow("Posição vertical", -200, 200, 0, " %", 1, 0.5)
-        self.a_scale = SliderRow("Escala", 10, 500, 100, " %")
-        for w in (self.a_x, self.a_y, self.a_scale):
-            av.addWidget(w)
-        b_adj = QPushButton("Restaurar esta tela")
-        with_icon(b_adj, "")
-        b_adj.clicked.connect(self._reset_adj)
-        av.addWidget(b_adj)
-        v.addWidget(self.adj_box)
-        self.adj_box.setVisible(False)
-
-        # — ajuste
-        v.addWidget(self._section("Ajuste (como no Windows)"))
-        self.mode = QComboBox()
+        v1.addWidget(self._section("Como encaixar na tela"))
+        self.mode = NoWheelCombo()
         for key, label, tip in FIT_MODES:
             self.mode.addItem(label, key)
             self.mode.setItemData(self.mode.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
         self.mode.currentIndexChanged.connect(self._on_mode)
-        v.addWidget(self.mode)
+        v1.addWidget(self.mode)
         self.mode_tip = QLabel("")
         self.mode_tip.setObjectName("muted")
         self.mode_tip.setWordWrap(True)
-        v.addWidget(self.mode_tip)
-
+        v1.addWidget(self.mode_tip)
         bg_row = QHBoxLayout()
         bg_row.addWidget(QLabel("Cor de fundo"))
         bg_row.addStretch(1)
@@ -755,46 +1179,9 @@ class PropertiesPanel(QWidget):
         self.bg_btn.setFixedSize(64, 26)
         self.bg_btn.clicked.connect(self._pick_bg)
         bg_row.addWidget(self.bg_btn)
-        v.addLayout(bg_row)
+        v1.addLayout(bg_row)
 
-        # — posição e escala
-        v.addWidget(self._section("Posição e escala"))
-        self.s_scale = SliderRow("Escala", 10, 500, 100, " %")
-        self.s_x = SliderRow("Posição horizontal", -200, 200, 0, " %", 1, 0.5)
-        self.s_y = SliderRow("Posição vertical", -200, 200, 0, " %", 1, 0.5)
-        self.s_rot = SliderRow("Rotação", -180, 180, 0, "°", 1, 0.5)
-        for w in (self.s_scale, self.s_x, self.s_y, self.s_rot):
-            v.addWidget(w)
-
-        # — perspectiva
-        v.addWidget(self._section("Perspectiva"))
-        self.s_ph = SliderRow("Horizontal (esq ↔ dir)", -100, 100, 0, "")
-        self.s_pv = SliderRow("Vertical (topo ↔ base)", -100, 100, 0, "")
-        v.addWidget(self.s_ph)
-        v.addWidget(self.s_pv)
-        fl = QHBoxLayout()
-        self.c_fh = QCheckBox("Espelhar ↔")
-        self.c_fv = QCheckBox("Espelhar ↕")
-        fl.addWidget(self.c_fh)
-        fl.addWidget(self.c_fv)
-        fl.addStretch(1)
-        v.addLayout(fl)
-
-        row2 = QHBoxLayout()
-        b3 = QPushButton("Restaurar")
-        b3.setToolTip("Volta escala, posição, rotação e perspectiva ao padrão (tecla R)")
-        with_icon(b3, "")
-        b3.clicked.connect(self.reset_adjust)
-        self.b_copy = QPushButton("Copiar p/ todas")
-        self.b_copy.setToolTip("Replica os ajustes desta tela em todas as telas")
-        with_icon(self.b_copy, "")
-        self.b_copy.clicked.connect(self.copy_to_all)
-        row2.addWidget(b3)
-        row2.addWidget(self.b_copy)
-        v.addLayout(row2)
-
-        # — recentes
-        v.addWidget(self._section("Recentes"))
+        v1.addWidget(self._section("Recentes"))
         self.recent = QListWidget()
         self.recent.setViewMode(QListWidget.ViewMode.IconMode)
         self.recent.setIconSize(QSize(96, 54))
@@ -804,19 +1191,165 @@ class PropertiesPanel(QWidget):
         self.recent.setFixedHeight(140)
         self.recent.itemClicked.connect(
             lambda it: self.recent_picked.emit(it.data(Qt.ItemDataRole.UserRole)))
-        v.addWidget(self.recent)
+        v1.addWidget(self.recent)
+        v1.addStretch(1)
 
-        tips = QLabel("<b>Atalhos na área das telas</b><br>"
-                      "Arrastar → mover · Roda → zoom<br>"
-                      "Ctrl + roda / Ctrl + arrastar → girar<br>"
-                      "Shift + arrastar → perspectiva<br>"
-                      "Setas → ajuste fino (Shift = 10×) · R → restaurar<br>"
-                      "Estendido: Alt + arrastar / Alt + roda / Alt + setas → só a tela escolhida<br>"
-                      "Duplo clique ou arrastar arquivo do Explorer → trocar imagem")
+        # ═══ aba 2: Ajuste ═══
+        v2 = page()
+        # tamanho real das telas (só no modo estendido)
+        self.phys_box = QWidget()
+        self.phys_box.setObjectName("pageBody")
+        pv = QVBoxLayout(self.phys_box)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(6)
+        pv.addWidget(self._section("Tamanho real das telas"))
+        pn = QLabel("Informe o tamanho (polegadas) e a posição real de cada tela: o app calcula como a "
+                    "imagem fica de verdade, do mesmo tamanho em todas.")
+        pn.setObjectName("muted")
+        pn.setWordWrap(True)
+        pn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        pv.addWidget(pn)
+        self.btn_phys = QPushButton("Usar tamanho real")
+        self.btn_phys.setCheckable(True)
+        self.btn_phys.setObjectName("lock")
+        self.btn_phys.toggled.connect(self.physical_toggled)
+        self.btn_phys_edit = QPushButton("Configurar telas…")
+        self.btn_phys_edit.clicked.connect(self.physical_edit)
+        self.phys_info = QLabel("")
+        self.phys_info.setObjectName("muted")
+        self.phys_info.setWordWrap(True)
+        self.phys_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        for b in (self.btn_phys, self.btn_phys_edit):
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            b.setMinimumWidth(0)
+        pv.addWidget(self.btn_phys)
+        pv.addWidget(self.btn_phys_edit)
+        pv.addWidget(self.phys_info)
+        v2.addWidget(self.phys_box)
+        self.phys_box.setVisible(False)
+
+        # ajuste da parte desta tela (só no modo estendido)
+        self.adj: SpanAdj | None = None
+        self.adj_box = QWidget()
+        self.adj_box.setObjectName("pageBody")
+        av = QVBoxLayout(self.adj_box)
+        av.setContentsMargins(0, 0, 0, 0)
+        av.setSpacing(6)
+        self.adj_section = self._section("Ajuste só desta tela")
+        av.addWidget(self.adj_section)
+        self._screen_btns: list = []
+        self.screen_row = QHBoxLayout()
+        self.screen_row.setSpacing(6)
+        av.addLayout(self.screen_row)
+        self.adj_tip = QLabel("Move ou amplia apenas o pedaço da imagem que aparece nesta tela, "
+                              "sem mexer nas outras. Clique numa tela e use Alt + arrastar / Alt + roda, "
+                              "ou ligue \"Travar tela\" na barra de cima.")
+        self.adj_tip.setObjectName("muted")
+        self.adj_tip.setWordWrap(True)
+        av.addWidget(self.adj_tip)
+        self.adj_warn = QLabel("")
+        self.adj_warn.setObjectName("warnNote")
+        self.adj_warn.setWordWrap(True)
+        self.adj_warn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.adj_warn.setVisible(False)
+        av.addWidget(self.adj_warn)
+        self.a_x = SliderRow("Posição horizontal", -200, 200, 0, " %", 1, 0.5)
+        self.a_y = SliderRow("Posição vertical", -200, 200, 0, " %", 1, 0.5)
+        self.a_scale = SliderRow("Escala", 10, 500, 100, " %")
+        for w in (self.a_x, self.a_y, self.a_scale):
+            av.addWidget(w)
+        b_adj = QPushButton("Restaurar esta tela")
+        with_icon(b_adj, "\uE7A7")
+        b_adj.clicked.connect(self._reset_adj)
+        av.addWidget(b_adj)
+        self.b_adj_all = QPushButton("Voltar a uma imagem só")
+        self.b_adj_all.setToolTip("Zera o ajuste individual de TODAS as telas: a imagem volta a ser uma só, "
+                                  "esticada nas telas")
+        self.b_adj_all.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.b_adj_all.setMinimumWidth(0)
+        self.b_adj_all.clicked.connect(self.reset_all_adj)
+        av.addWidget(self.b_adj_all)
+        v2.insertWidget(0, self.adj_box)
+        self.adj_box.setVisible(False)
+
+        self.sec_pos = self._section("Posição e escala")
+        v2.addWidget(self.sec_pos)
+        self.lock_note = QLabel("🔒 Trava ligada: tudo vale só para a tela escolhida (bloco de cima). "
+                                "Os controles da imagem toda ficam escondidos até você desligar a trava.")
+        self.lock_note.setObjectName("lockNote")
+        self.lock_note.setWordWrap(True)
+        self.lock_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lock_note.setVisible(False)
+        v2.addWidget(self.lock_note)
+        self.btn_unlock = QPushButton("Desligar a trava")
+        self.btn_unlock.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.btn_unlock.setMinimumWidth(0)
+        self.btn_unlock.clicked.connect(self.lock_off)
+        self.btn_unlock.setVisible(False)
+        v2.addWidget(self.btn_unlock)
+        self.s_scale = SliderRow("Escala", 10, 500, 100, " %")
+        self.s_x = SliderRow("Posição horizontal", -200, 200, 0, " %", 1, 0.5)
+        self.s_y = SliderRow("Posição vertical", -200, 200, 0, " %", 1, 0.5)
+        self.s_rot = SliderRow("Rotação", -180, 180, 0, "°", 1, 0.5)
+        for w in (self.s_scale, self.s_x, self.s_y, self.s_rot):
+            v2.addWidget(w)
+
+        self.sec_persp = self._section("Perspectiva")
+        v2.addWidget(self.sec_persp)
+        self.s_ph = SliderRow("Horizontal (esq ↔ dir)", -100, 100, 0, "")
+        self.s_pv = SliderRow("Vertical (topo ↔ base)", -100, 100, 0, "")
+        v2.addWidget(self.s_ph)
+        v2.addWidget(self.s_pv)
+        fl = QHBoxLayout()
+        self.c_fh = QCheckBox("Espelhar ↔")
+        self.c_fv = QCheckBox("Espelhar ↕")
+        fl.addWidget(self.c_fh)
+        fl.addWidget(self.c_fv)
+        fl.addStretch(1)
+        v2.addLayout(fl)
+
+        row2 = QHBoxLayout()
+        b3 = QPushButton("Restaurar")
+        self.b_restore = b3
+        b3.setToolTip("Volta escala, posição, rotação e perspectiva ao padrão (tecla R)")
+        with_icon(b3, "\uE7A7")
+        b3.clicked.connect(self.reset_adjust)
+        self.b_copy = QPushButton("Copiar p/ todas")
+        self.b_copy.setToolTip("Replica os ajustes desta tela em todas as telas")
+        with_icon(self.b_copy, "\uE8C8")
+        self.b_copy.clicked.connect(self.copy_to_all)
+        for b in (b3, self.b_copy):       # podem encolher com o painel em vez de alargá-lo
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            b.setMinimumWidth(0)
+        row2.addWidget(b3, 1)
+        row2.addWidget(self.b_copy, 1)
+        v2.addLayout(row2)
+        v2.addStretch(1)
+
+        # ═══ aba 3: Atalhos ═══
+        v3 = page()
+        tips = QLabel("<b>Na área das telas</b><br>"
+                      "• Arrastar → mover a imagem<br>"
+                      "• Roda do mouse → zoom<br>"
+                      "• Ctrl + roda / Ctrl + arrastar → girar<br>"
+                      "• Shift + arrastar → perspectiva<br>"
+                      "• Setas → ajuste fino (Shift = 10×)<br>"
+                      "• R → restaurar · Tab → próxima tela<br>"
+                      "• Duplo clique ou arrastar arquivo do Explorer → trocar imagem<br><br>"
+                      "<b>Modo estendido</b><br>"
+                      "• Alt + arrastar / Alt + roda / Alt + setas → só a tela escolhida<br>"
+                      "• L (ou botão Travar tela) → tudo vale só para a tela escolhida, sem Alt<br><br>"
+                      "<b>Geral</b><br>"
+                      "• Ctrl + Z → desfazer · Ctrl + Enter → aplicar · F5 → detectar telas")
         tips.setObjectName("tips")
         tips.setWordWrap(True)
-        v.addWidget(tips)
-        v.addStretch(1)
+        tips.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        v3.addWidget(tips)
+        v3.addStretch(1)
+
+        self._locked = False
+        self._span = False
+        self.set_tab(0)
 
         # conexões
         self.s_scale.valueChanged.connect(lambda x: self._set("scale", x))
@@ -830,6 +1363,60 @@ class PropertiesPanel(QWidget):
         self.a_x.valueChanged.connect(lambda x: self._set_adj("offset_x", x))
         self.a_y.valueChanged.connect(lambda x: self._set_adj("offset_y", x))
         self.a_scale.valueChanged.connect(lambda x: self._set_adj("scale", x))
+
+    def set_screens(self, labels, selected: int):
+        """Botões Tela 1 | Tela 2 …: escolhem qual tela se está ajustando (sem precisar clicar no desenho)."""
+        if len(self._screen_btns) != len(labels):
+            while self.screen_row.count():
+                it = self.screen_row.takeAt(0)
+                if it.widget() is not None:
+                    it.widget().deleteLater()
+            self._screen_btns = []
+            for i in range(len(labels)):
+                b = QPushButton(labels[i])
+                b.setCheckable(True)
+                b.setObjectName("screenBtn")
+                b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                b.setMinimumWidth(0)
+                b.clicked.connect(lambda _=False, n=i: self.screen_picked.emit(n))
+                self.screen_row.addWidget(b, 1)
+                self._screen_btns.append(b)
+        for i, b in enumerate(self._screen_btns):
+            b.setText(labels[i])
+            b.setChecked(i == selected)
+
+    def set_adj_warning(self, texto: str):
+        self.adj_warn.setText(texto)
+        self.adj_warn.setVisible(bool(texto))
+
+    def set_phys_state(self, on: bool, resumo: str):
+        self.btn_phys.blockSignals(True)
+        self.btn_phys.setChecked(on)
+        self.btn_phys.blockSignals(False)
+        self.btn_phys.setText("Tamanho real: LIGADO" if on else "Usar tamanho real")
+        self.phys_info.setText(resumo)
+
+    def set_lock(self, on: bool):
+        self._locked = bool(on)          # o que o usuario pediu (vale mesmo no modo individual)
+        self._apply_lock()
+
+    def _apply_lock(self):
+        """Trava individual: esconde os controles da imagem toda (só vale o ajuste da tela) — só no estendido."""
+        on = self._locked and self._span
+        self.lock_note.setVisible(on)
+        self.btn_unlock.setVisible(on)
+        for w in (self.sec_pos, self.s_scale, self.s_x, self.s_y, self.s_rot, self.sec_persp,
+                  self.s_ph, self.s_pv, self.c_fh, self.c_fv, self.b_restore):
+            w.setVisible(not on)          # escondidos (não só cinza): sobra só o ajuste da tela escolhida
+        for w in (self.s_scale, self.s_x, self.s_y, self.s_rot, self.s_ph, self.s_pv,
+                  self.c_fh, self.c_fv):
+            w.setEnabled(not on)
+        self.sec_pos.setToolTip("Bloqueado pela trava individual" if on else "")
+
+    def set_tab(self, i: int):
+        self.stack.setCurrentIndex(i)
+        for n, b in enumerate(self.tab_btns):
+            b.setChecked(n == i)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -883,11 +1470,15 @@ class PropertiesPanel(QWidget):
         self.cfg = cfg
         self.adj = adj
         self.adj_box.setVisible(adj is not None)
+        self.phys_box.setVisible(span)
         if adj is not None:
             self.adj_section.setText(adj_title.upper())
         self.title.setText(title)
         self.subtitle.setText(subtitle)
         self.b_copy.setVisible(not span)
+        self.sec_pos.setText("POSIÇÃO E ESCALA — IMAGEM TODA" if span else "POSIÇÃO E ESCALA")
+        self._span = bool(span)
+        self._apply_lock()
         self.refresh_values()
 
     def refresh_values(self):
@@ -928,7 +1519,8 @@ class PropertiesPanel(QWidget):
                 p = QPainter(pm)
                 p.drawImage((w - s.width()) // 2, (h - s.height()) // 2, s)
                 p.end()
-                self.img_name.setText(f"{Path(c.image).name}  ·  {size[0]}×{size[1]} px")
+                tag = "  ·  ▶ animado" if animado.is_animated(c.image) else ""
+                self.img_name.setText(f"{Path(c.image).name}  ·  {size[0]}×{size[1]} px{tag}")
             else:
                 self.img_name.setText(f"⚠ Imagem não encontrada: {c.image}")
         else:
@@ -1002,6 +1594,29 @@ class LayoutCanvas(QWidget):
             self._cache[full_key] = pm
         return pm
 
+    def _render_phys_part(self, m: "Monitor", cfg, adj, lay, r: QRectF):
+        """Tela `m` no modo tamanho real (pré-visualização reduzida, com cache)."""
+        plane, parts = lay
+        part, tf = parts[m.device]
+        dpr = self.devicePixelRatioF()
+        full_key = ("phys", m.device, cfg.key(), adj.key(), int(r.width()), int(r.height()),
+                    self.win.phys_sig(), m.w, m.h, dpr)
+        pm = self._cache.get(full_key)
+        if pm is None:
+            if len(self._cache) > 48:
+                self._cache.clear()
+            pm = QPixmap(max(1, math.ceil(r.width() * dpr)), max(1, math.ceil(r.height() * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(QColor("#000"))
+            img, (iw, ih) = self.win.store.preview(cfg.image)
+            p = QPainter(pm)
+            p.scale(r.width() / m.w, r.height() / m.h)       # pixels da tela → pixels desta miniatura
+            p.setTransform(tf, True)
+            paint_span_part(p, cfg, adj, img, iw, ih, plane, part, 1.0)
+            p.end()
+            self._cache[full_key] = pm
+        return pm
+
     def _render_part(self, key, cfg, adj, bbox: QRectF, r: QRectF, k):
         """Pedaço da imagem estendida que cai na tela `r`, já com o ajuste só dessa tela."""
         dpr = self.devicePixelRatioF()
@@ -1056,7 +1671,11 @@ class LayoutCanvas(QWidget):
             if win.span_mode:
                 cfg = win.span_cfg
                 adj = win.span_adj.get(m.device) or SpanAdj()
-                p.drawPixmap(r.topLeft(), self._render_part(m.device, cfg, adj, bbox, r, sc))
+                lay = span_layout(win.monitors, win.active_phys()) if win.active_phys() else None
+                if lay is not None:
+                    p.drawPixmap(r.topLeft(), self._render_phys_part(m, cfg, adj, lay, r))
+                else:
+                    p.drawPixmap(r.topLeft(), self._render_part(m.device, cfg, adj, bbox, r, sc))
             else:
                 cfg = win.cfgs[m.device]
                 p.drawPixmap(r.topLeft(), self._render(m.device, cfg, r.width(), r.height(), sc))
@@ -1076,6 +1695,19 @@ class LayoutCanvas(QWidget):
                           2.6 if selected else 1.4))
             p.drawRoundedRect(inner, 7, 7)
             self._draw_badges(p, inner, m, selected)
+            if win.span_mode and win.span_lock and i == win.selected:
+                p.save()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(ACCENT))
+                pill = QRectF(inner.right() - 118, inner.y() + 10, 108, 24)
+                p.drawRoundedRect(pill, 12, 12)
+                p.setPen(QColor("white"))
+                f = QFont(self.font())
+                f.setBold(True)
+                f.setPointSizeF(8.5)
+                p.setFont(f)
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, "🔒 só esta tela")
+                p.restore()
 
         if win.span_mode:
             p.setPen(QPen(QColor(ACCENT), 1.2, Qt.PenStyle.DashLine))
@@ -1086,9 +1718,12 @@ class LayoutCanvas(QWidget):
             f.setPointSizeF(9)
             f.setBold(True)
             p.setFont(f)
-            p.drawText(QRectF(bbox.x() - 8, bbox.y() - 28, 560, 18),
+            p.drawText(QRectF(bbox.x() - 8, bbox.y() - 28, 760, 18),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                       "ESTENDIDO — arraste = imagem toda · Alt + arrastar = só a tela escolhida")
+                       ("ESTENDIDO 🔒 TRAVA INDIVIDUAL — tudo vale só para a tela escolhida"
+                        if win.span_lock else
+                        "ESTENDIDO — arraste = imagem toda · Alt + arrastar = só a tela escolhida")
+                       + ("   ·   TAMANHO REAL" if win.active_phys() else ""))
 
     def _draw_badges(self, p: QPainter, r: QRectF, m: Monitor, selected: bool):
         # número da tela
@@ -1125,8 +1760,10 @@ class LayoutCanvas(QWidget):
         return rects[self.win.selected] if rects else QRectF(0, 0, 1, 1)
 
     def _alt(self, mods) -> bool:
-        """Alt no modo estendido = mexe só na tela escolhida, não na imagem toda."""
-        return bool(mods & Qt.KeyboardModifier.AltModifier) and self.win.span_mode
+        """No estendido, mexe só na tela escolhida (não na imagem toda) quando a trava individual
+        está ligada ou com Alt apertado."""
+        return self.win.span_mode and (self.win.span_lock
+                                       or bool(mods & Qt.KeyboardModifier.AltModifier))
 
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
@@ -1316,13 +1953,22 @@ class IdentifyOverlay(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSAO}")
         self.setWindowIcon(app_icon())      # canto da janela e barra de tarefas
         self.resize(1380, 820)
         self.store = ImageStore()
         self.monitors: list[Monitor] = []
         self.cfgs: dict[str, WallCfg] = {}
         self.span_cfg = WallCfg()
+        self.span_lock = False       # estendido: gestos valem só para a tela escolhida
+        self.span_physical = False   # estendido: usa o tamanho real (cm) das telas
+        self.phys: dict[str, PhysCfg] = {}
+        self.live_on = False         # papel de parede animado ligado (volta a rodar ao reabrir)
+        self.live_fps = animado.FPS_PADRAO
+        self.live_pause_full = True  # pausa sozinho com jogo/app em tela cheia
+        self._quitting = False
+        self._tray_avisou = False
+        self._live_sig = None
         self.span_adj: dict[str, SpanAdj] = {}   # ajuste só de uma tela no modo estendido
         self.span_mode = False
         self.selected = 0
@@ -1332,6 +1978,11 @@ class MainWindow(QMainWindow):
 
         self._load_config()
         self._build_ui()
+        self.panel.set_lock(self.span_lock)
+        self.live = animado.LiveWallpaper()
+        self.live.fps = self.live_fps
+        self.live.pause_fullscreen = self.live_pause_full
+        self.live.state_changed.connect(self._on_live_state)
         self._build_tray()
 
         self._save_timer = QTimer(self, singleShot=True, interval=700)
@@ -1346,6 +1997,7 @@ class MainWindow(QMainWindow):
 
         self.redetect()
         self.history = [self._snapshot()]
+        QTimer.singleShot(900, self._live_autostart)
 
     # ——— UI
     def _build_ui(self):
@@ -1357,15 +2009,15 @@ class MainWindow(QMainWindow):
         bar = QFrame()
         bar.setObjectName("toolbar")
         h = QHBoxLayout(bar)
-        h.setContentsMargins(16, 10, 16, 10)
-        h.setSpacing(8)
-        logo = QLabel("▣  Wallpaper Studio")
+        h.setContentsMargins(14, 10, 14, 10)
+        h.setSpacing(6)
+        logo = QLabel("Wallpaper Studio")
         logo.setObjectName("logo")
         h.addWidget(logo)
         h.addSpacing(14)
 
-        self.btn_ind = QPushButton("Individual por tela")
-        self.btn_span = QPushButton("Estender em todas")
+        self.btn_ind = QPushButton("Individual")
+        self.btn_span = QPushButton("Estendido")
         grp = QButtonGroup(self)
         seg = QHBoxLayout()
         seg.setSpacing(0)
@@ -1379,25 +2031,75 @@ class MainWindow(QMainWindow):
         h.addSpacing(14)
         self.btn_ind.setChecked(not self.span_mode)
         self.btn_span.setChecked(self.span_mode)
+        self.btn_ind.setToolTip("Uma imagem diferente em cada tela")
+        self.btn_span.setToolTip("Uma imagem só cobrindo todas as telas")
         self.btn_ind.clicked.connect(lambda: self.set_span(False))
         self.btn_span.clicked.connect(lambda: self.set_span(True))
 
-        for text, tip, slot in (("⟳  Detectar telas", "Lê de novo monitores e resoluções", self.redetect),
-                                ("Identificar", "Mostra o número em cada tela", self.identify),
-                                ("↶  Desfazer", "Ctrl+Z", self.undo)):
+        self.btn_lock = QPushButton("Travar tela")
+        self.btn_lock.setCheckable(True)
+        self.btn_lock.setObjectName("lock")
+        self.btn_lock.setToolTip("Estendido: ligado, arrastar, roda e setas mexem SÓ na tela escolhida "
+                                 "(a imagem toda fica parada). Atalho: L")
+        self.btn_lock.setChecked(self.span_lock)
+        self._lock_icons()
+        _fit_bold(self.btn_lock)
+        self.btn_lock.setVisible(self.span_mode)
+        self.btn_lock.toggled.connect(self.set_lock)
+        h.addWidget(self.btn_lock)
+        h.addSpacing(14)
+
+        for text, tip, slot, ico in (("Detectar", "Lê de novo monitores e resoluções (F5)", self.redetect, "\uE72C"),
+                                     ("Identificar", "Mostra o número em cada tela", self.identify, "\uE7F4"),
+                                     ("Desfazer", "Ctrl+Z", self.undo, "\uE7A7")):
             b = QPushButton(text)
             b.setToolTip(tip)
+            ok_icon = with_icon(b, ico)
+            if ok_icon and text in ("Detectar", "Desfazer"):   # só ícone: o texto fica na dica
+                b.setText("")
+                b.setProperty("iconOnly", True)
+                b.setMinimumWidth(b.sizeHint().width())
             b.clicked.connect(slot)
             h.addWidget(b)
+        self.btn_live = QPushButton("Animado")
+        self.btn_live.setToolTip("Papel de parede animado (vídeo ou GIF): iniciar, pausar, parar e opções")
+        with_icon(self.btn_live, "\uE768")
+        ml = QMenu(self.btn_live)
+        self.act_live = ml.addAction("Iniciar animação", self._toggle_live)
+        self.act_live_pause = ml.addAction("Pausar", self._toggle_live_pause)
+        ml.addSeparator()
+        self.act_pause_full = ml.addAction("Pausar com jogo em tela cheia")
+        self.act_pause_full.setCheckable(True)
+        self.act_pause_full.setChecked(self.live_pause_full)
+        self.act_pause_full.toggled.connect(self._set_pause_full)
+        mf = ml.addMenu("Quadros por segundo")
+        self.fps_group = QActionGroup(self)
+        for n in animado.FPS_OPCOES:
+            a = mf.addAction(f"{n} fps")
+            a.setCheckable(True)
+            a.setChecked(n == self.live_fps)
+            self.fps_group.addAction(a)
+            a.triggered.connect(lambda _=False, n=n: self._set_live_fps(n))
+        ml.addSeparator()
+        self.act_autostart = ml.addAction("Iniciar com o Windows")
+        self.act_autostart.setCheckable(True)
+        self.act_autostart.setChecked(animado.autostart_get())
+        self.act_autostart.toggled.connect(self._set_autostart)
+        self.act_live_pause.setEnabled(False)
+        self.btn_live.setMenu(ml)
+        h.addWidget(self.btn_live)
         h.addStretch(1)
-        b = QPushButton("Abrir perfil")
-        b.clicked.connect(self.load_profile)
+        b = QPushButton("Perfil")
+        b.setToolTip("Salvar ou abrir um perfil (ex.: trabalho, jogo)")
+        with_icon(b, "\uE74E")
+        mp = QMenu(b)
+        mp.addAction("Abrir perfil…", self.load_profile)
+        mp.addAction("Salvar perfil…", self.save_profile)
+        b.setMenu(mp)
         h.addWidget(b)
-        b = QPushButton("Salvar perfil")
-        b.clicked.connect(self.save_profile)
-        h.addWidget(b)
-        self.btn_apply = QPushButton("✓  Aplicar no Windows" if IS_WIN else "✓  Gerar imagem")
+        self.btn_apply = QPushButton("Aplicar no Windows" if IS_WIN else "Gerar imagem")
         self.btn_apply.setObjectName("accent")
+        with_icon(self.btn_apply, "\uE73E", "#ffffff")
         _fit_bold(self.btn_apply)
         self.btn_apply.setToolTip("Ctrl+Enter")
         self.btn_apply.clicked.connect(self.apply)
@@ -1408,14 +2110,9 @@ class MainWindow(QMainWindow):
         self.canvas = LayoutCanvas(self)
         split.addWidget(self.canvas)
         self.panel = PropertiesPanel(self.store)
-        scroll = QScrollArea()
-        scroll.setWidget(self.panel)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(360)
-        scroll.setMaximumWidth(520)
-        scroll.setObjectName("panelScroll")
-        split.addWidget(scroll)
+        self.panel.setMinimumWidth(360)
+        self.panel.setMaximumWidth(520)
+        split.addWidget(self.panel)
         split.setStretchFactor(0, 1)
         split.setSizes([1000, 400])
         root.addWidget(split, 1)
@@ -1430,12 +2127,18 @@ class MainWindow(QMainWindow):
         self.panel.choose_image.connect(self.choose_image)
         self.panel.remove_image.connect(lambda: self.set_image(""))
         self.panel.copy_to_all.connect(self.copy_to_all)
+        self.panel.physical_toggled.connect(self.set_span_physical)
+        self.panel.physical_edit.connect(self.edit_physical)
+        self.panel.screen_picked.connect(self.select)
+        self.panel.reset_all_adj.connect(self.reset_all_adj)
+        self.panel.lock_off.connect(lambda: self.set_lock(False))
         self.panel.reset_adjust.connect(self.reset_adjust)
         self.panel.recent_picked.connect(self.set_image)
         self.panel.set_recents(self.recents)
 
         for seq, slot in (("Ctrl+Z", self.undo), ("Ctrl+O", self.choose_image),
-                          ("Ctrl+Return", self.apply), ("F5", self.redetect)):
+                          ("Ctrl+Return", self.apply), ("F5", self.redetect),
+                          ("L", lambda: self.span_mode and self.set_lock(not self.span_lock))):
             a = QAction(self)
             a.setShortcut(QKeySequence(seq))
             a.triggered.connect(slot)
@@ -1451,14 +2154,246 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("Abrir Wallpaper Studio", self._show_front)
         menu.addAction("Aplicar no Windows" if IS_WIN else "Gerar imagem", self.apply)
+        menu.addAction("Pausar / retomar animação", self._toggle_live_pause)
+        menu.addAction("Parar animação", self.stop_live)
         menu.addSeparator()
-        menu.addAction("Sair", self.close)
+        menu.addAction("Sair", self._quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
             lambda r: self._show_front() if r in (QSystemTrayIcon.ActivationReason.Trigger,
                                                   QSystemTrayIcon.ActivationReason.DoubleClick)
             else None)
         self.tray.show()
+
+    # ——— papel de parede animado
+    # ——— tamanho real das telas (estendido)
+    def _ensure_phys(self):
+        for dev, p in phys_defaults(self.monitors).items():
+            atual = self.phys.get(dev)
+            if atual is None or atual.diag_in <= 0:      # ausente ou invalido no config: usa o padrao
+                self.phys[dev] = p
+
+    def active_phys(self):
+        """Dados físicos para desenhar, ou None quando o modo está desligado/incompleto."""
+        if not (self.span_mode and self.span_physical and self.monitors):
+            return None
+        if any(m.device not in self.phys or self.phys[m.device].diag_in <= 0 for m in self.monitors):
+            return None
+        return self.phys
+
+    def phys_sig(self):
+        ph = self.active_phys()
+        return None if ph is None else tuple((m.device,) + ph[m.device].key() for m in self.monitors)
+
+    def _phys_summary(self) -> str:
+        partes = []
+        for m in self.monitors:
+            p = self.phys.get(m.device)
+            if p and p.diag_in > 0:
+                w, _ = phys_size_cm(m, p)
+                if w <= 0:
+                    continue
+                partes.append(f"Tela {m.index}: {p.diag_in:.1f}″ ({m.w / w:.0f} px/cm)")
+        return "  ·  ".join(partes)
+
+    def _sync_phys_box(self):
+        self.panel.set_phys_state(self.span_physical, self._phys_summary())
+        self.panel.set_screens([f"Tela {m.index}" for m in self.monitors], self.selected)
+        self._sync_adj_warning()
+
+    def _sync_adj_warning(self):
+        """Avisa quando duas telas mostram a mesma parte da imagem (parece uma cópia)."""
+        pares = span_overlaps(self.monitors, self.active_phys(), self.span_adj) if (
+            self.span_mode and len(self.monitors) > 1) else []
+        txt = ""
+        if pares:
+            a, b = pares[0]
+            txt = (f"⚠ A tela {b} está mostrando quase a mesma parte da imagem que a tela {a}, por isso "
+                   f"parece uma cópia. Use \"Voltar a uma imagem só\" ou arraste/escale de novo.")
+        self.panel.set_adj_warning(txt)
+
+    def reset_all_adj(self):
+        self.span_adj.clear()
+        self.canvas._cache.clear()
+        self.refresh_panel()
+        self.on_cfg_edited()
+        self.status.showMessage("Ajustes individuais zerados: a imagem voltou a ser uma só nas telas.", 4000)
+    def set_span_physical(self, on: bool):
+        on = bool(on)
+        if on and any(not a.is_default() for a in self.span_adj.values()):
+            r = QMessageBox.question(
+                self, APP_NAME, "Zerar os ajustes manuais por tela (escala e posição)?\n\n"
+                                "Com o tamanho real ligado o app já iguala o tamanho nas telas; manter os "
+                                "ajustes manuais antigos pode contar em dobro.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if r == QMessageBox.StandardButton.Yes:
+                self.span_adj.clear()
+        self.span_physical = on
+        self._ensure_phys()
+        self.refresh_panel()
+        self.canvas._cache.clear()
+        self.on_cfg_edited()
+        self.status.showMessage("Tamanho real das telas LIGADO." if on else "Tamanho real desligado.", 3500)
+
+    def edit_physical(self):
+        self._ensure_phys()
+        dlg = PhysicalDialog(self.monitors, self.phys, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.phys.update(dlg.result_phys())
+            if self.span_physical:
+                self.refresh_panel()
+                self.canvas._cache.clear()
+                self.on_cfg_edited()
+            else:
+                self.set_span_physical(True)
+
+    def _live_painter(self, m: Monitor):
+        """Função que a janela animada da tela `m` chama a cada quadro (lê o estado atual do editor)."""
+        def paint(p, rect, img):
+            iw, ih = (img.width(), img.height()) if img is not None else (0, 0)
+            if self.span_mode:
+                adj = self.span_adj.get(m.device) or SpanAdj()
+                lay = span_layout(self.monitors, self.active_phys()) if self.active_phys() else None
+                if lay is not None:
+                    plane, parts = lay
+                    part, tf = parts[m.device]
+                    p.setTransform(tf, True)
+                    paint_span_part(p, self.span_cfg, adj, img, iw, ih, plane, part, 1.0)
+                    return
+                minx, miny, bw, bh = virtual_bbox(self.monitors)
+                ox, oy = m.x - minx, m.y - miny
+                p.translate(-ox, -oy)
+                paint_span_part(p, self.span_cfg, adj, img, iw, ih,
+                                QRectF(0, 0, bw, bh), QRectF(ox, oy, m.w, m.h), 1.0)
+            else:
+                paint_wallpaper(p, self.cfgs[m.device], img, iw, ih, rect, 1.0)
+        return paint
+
+    def _live_specs(self) -> list:
+        specs = []
+        if self.span_mode:
+            path = self.span_cfg.image
+            if animado.is_animated(path):
+                specs = [animado.LiveSpec(m.device, m.x, m.y, m.w, m.h, path, self._live_painter(m))
+                         for m in self.monitors]
+        else:
+            for m in self.monitors:
+                path = self.cfgs[m.device].image
+                if animado.is_animated(path):
+                    specs.append(animado.LiveSpec(m.device, m.x, m.y, m.w, m.h, path, self._live_painter(m)))
+        return specs
+
+    def _live_signature(self):
+        """Muda quando troca modo, arquivo ou disposição das telas (aí a animação reinicia)."""
+        paths = (self.span_cfg.image,) if self.span_mode else tuple(
+            self.cfgs[m.device].image for m in self.monitors)
+        return (self.span_mode, paths, tuple((m.device, m.x, m.y, m.w, m.h) for m in self.monitors))
+
+    def start_live(self, quiet: bool = False) -> bool:
+        specs = self._live_specs()
+        if not specs:
+            if not quiet:
+                QMessageBox.information(
+                    self, APP_NAME, "Escolha um vídeo (MP4, WebM, MKV…) ou um GIF animado numa tela "
+                                    "(ou no modo Estendido) e tente de novo.")
+            self.live.stop()
+            if self.live_on:               # nada mais para animar: não religa sozinho ao abrir
+                self.live_on = False
+                self._save_timer.start()
+            return False
+        self.live.pause_fullscreen = self.live_pause_full
+        if not self.live.start(specs, self.live_fps):
+            if not quiet:
+                QMessageBox.warning(self, APP_NAME, f"Não consegui iniciar a animação:\n{self.live.error}")
+            return False
+        self._live_sig = self._live_signature()
+        if not self.live_on:
+            self.live_on = True
+            self._save_timer.start()
+        return True
+
+    def stop_live(self):
+        self.live.stop()
+        if self.live_on:
+            self.live_on = False
+            self._save_timer.start()
+
+    def _toggle_live(self):
+        if self.live.running:
+            self.stop_live()
+        else:
+            self.start_live()
+
+    def _toggle_live_pause(self):
+        if self.live.running:
+            self.live.set_user_paused(not self.live.user_paused)
+
+    def _set_pause_full(self, on: bool):
+        self.live_pause_full = bool(on)
+        self.live.pause_fullscreen = self.live_pause_full
+        self._save_timer.start()
+
+    def _set_live_fps(self, n: int):
+        self.live_fps = n
+        self.live.set_fps(n)
+        self._save_timer.start()
+
+    def _set_autostart(self, on: bool):
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(self, APP_NAME, "'Iniciar com o Windows' só funciona no WallpaperStudio.exe.")
+        elif not animado.autostart_set(on, sys.executable):
+            QMessageBox.warning(self, APP_NAME, "Não consegui gravar a opção de iniciar com o Windows.")
+        else:
+            self.status.showMessage("Vai iniciar com o Windows (na bandeja)." if on
+                                    else "Não inicia mais com o Windows.", 4000)
+            return
+        self.act_autostart.blockSignals(True)
+        self.act_autostart.setChecked(animado.autostart_get())
+        self.act_autostart.blockSignals(False)
+
+    def _on_live_state(self, st: str):
+        rodando = st != "parado"
+        self.act_live.setText("Parar animação" if rodando else "Iniciar animação")
+        self.act_live_pause.setEnabled(rodando)
+        self.act_live_pause.setText("Retomar" if self.live.user_paused else "Pausar")
+        ic = "\uE769" if st == "pausado" else "\uE768"
+        with_icon_only = glyph_icon(ic, "#ffffff" if rodando else "#f5f5f7")
+        if not with_icon_only.isNull():
+            self.btn_live.setIcon(with_icon_only)
+        self.btn_live.setStyleSheet(f"background:{ACCENT}; color:white; font-weight:600;" if rodando else "")
+        msg = {"rodando": "Animação rodando.",
+               "pausado": ("Animação pausada." if self.live.user_paused
+                           else "Animação pausada: app em tela cheia detectado (volta sozinha)."),
+               "parado": "Animação parada."}[st]
+        if hasattr(self, "status"):
+            self.status.showMessage(msg, 4000)
+
+    def _live_changed(self):
+        """Chamado quando algo muda no editor: troca de arquivo/modo reinicia; o resto só redesenha."""
+        live = getattr(self, "live", None)
+        if live is None or not live.running:
+            return
+        if self._live_signature() != self._live_sig:
+            self.start_live(quiet=True)
+        else:
+            live.refresh()
+
+    def _live_after_apply(self):
+        if self._live_specs():
+            if self.start_live(quiet=True):
+                self.status.showMessage("Animação iniciada. Pausar/parar: botão Animado ou ícone da "
+                                        "bandeja.", 7000)
+        elif self.live.running:
+            self.stop_live()
+
+    def _live_autostart(self):
+        if self.live_on and not self.live.running:
+            if not self.start_live(quiet=True):
+                self.live_on = False
+
+    def _quit(self):
+        self._quitting = True
+        self.close()
 
     def _show_front(self):
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -1493,6 +2428,7 @@ class MainWindow(QMainWindow):
         self.monitors = detect_monitors()
         for m in self.monitors:
             self.cfgs.setdefault(m.device, WallCfg())
+        self._ensure_phys()
         self.selected = min(self.selected, max(0, len(self.monitors) - 1))
         self.canvas._cache.clear()
         self.refresh_panel()
@@ -1501,6 +2437,7 @@ class MainWindow(QMainWindow):
         parts = [f"{m.index}: {m.w}×{m.h}" + (f"@{m.hz}Hz" if m.hz else "") for m in self.monitors]
         self.status_lbl.setText(f"{len(self.monitors)} tela(s) detectada(s)  ·  área total {bw}×{bh} px"
                                 f"  ·  " + "   ".join(parts))
+        self._live_changed()
 
     def select(self, i: int):
         self.selected = i
@@ -1510,6 +2447,7 @@ class MainWindow(QMainWindow):
     def refresh_panel(self):
         if not self.monitors:
             return
+        self._sync_phys_box()
         if self.span_mode:
             _, _, bw, bh = virtual_bbox(self.monitors)
             m = self.monitors[self.selected]
@@ -1529,11 +2467,36 @@ class MainWindow(QMainWindow):
         if from_canvas:
             self.panel.refresh_values()
         self.canvas.update()
+        self._sync_adj_warning()
+        self._live_changed()
+        if not self._restoring:
+            self._save_timer.start()
+
+    def _lock_icons(self):
+        if not with_icon(self.btn_lock, "\uE72E" if self.span_lock else "\uE785"):
+            self.btn_lock.setText(("🔒 " if self.span_lock else "🔓 ") + "Travar tela")
+        else:
+            self.btn_lock.setText("  Travar tela")
+
+    def set_lock(self, on: bool):
+        on = bool(on)
+        if self.btn_lock.isChecked() != on:
+            self.btn_lock.blockSignals(True)
+            self.btn_lock.setChecked(on)
+            self.btn_lock.blockSignals(False)
+        self.span_lock = on
+        self.btn_lock.setIcon(glyph_icon("\uE72E" if on else "\uE785",
+                                         "#ffffff" if on else "#f5f5f7"))
+        self.panel.set_lock(on)
+        self.status.showMessage("Trava individual LIGADA: tudo vale só para a tela escolhida."
+                                if on else "Trava individual desligada.", 3500)
+        self.canvas.update()
         if not self._restoring:
             self._save_timer.start()
 
     def set_span(self, on: bool):
         self.span_mode = on
+        self.btn_lock.setVisible(on)
         if on and not self.span_cfg.image and self.monitors:
             self.span_cfg.image = self.cfgs[self.monitors[self.selected].device].image
         self.btn_span.setChecked(on)
@@ -1550,6 +2513,12 @@ class MainWindow(QMainWindow):
             self.recents = [path] + [r for r in self.recents if r != path]
             self.recents = self.recents[:16]
             self.panel.set_recents(self.recents)
+        if self.span_mode and os.path.normcase(path) != os.path.normcase(self.span_cfg.image) and any(not a.is_default() for a in self.span_adj.values()):
+            self.span_adj.clear()      # ajustes por tela eram da imagem antiga: viram "cópias" na nova
+            self.canvas._cache.clear()
+            self.refresh_panel()      # o painel guarda o SpanAdj da tela: sem isto edita um objeto orfao
+            self.status.showMessage("Imagem nova: os ajustes individuais das telas foram zerados "
+                                    "(Ctrl+Z desfaz).", 6000)
         self.active_cfg().image = path
         self.panel.refresh_values()
         self.on_cfg_edited()
@@ -1557,8 +2526,8 @@ class MainWindow(QMainWindow):
     def choose_image(self):
         start = os.path.dirname(self.active_cfg().image) if self.active_cfg().image else str(Path.home() / "Pictures")
         path, _ = QFileDialog.getOpenFileName(
-            self, "Escolher imagem", start,
-            "Imagens (" + " ".join("*" + e for e in IMG_EXT) + ");;Todos os arquivos (*)")
+            self, "Escolher imagem, GIF ou vídeo", start,
+            "Imagens, GIFs e vídeos (" + " ".join("*" + e for e in IMG_EXT) + ");;Todos os arquivos (*)")
         if path:
             self.set_image(path)
 
@@ -1592,7 +2561,7 @@ class MainWindow(QMainWindow):
         try:
             t0 = time.time()
             img = build_composite(self.monitors, self.cfgs, self.span_mode, self.span_cfg, self.store,
-                                  self.span_adj)
+                                  self.span_adj, self.active_phys())
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             out = DATA_DIR / f"wallpaper_{int(time.time())}.png"   # nome novo força o Windows a recarregar
             if not img.save(str(out), "PNG", 90):
@@ -1619,6 +2588,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "O Windows recusou o papel de parede.")
         else:
             QMessageBox.information(self, APP_NAME, f"Imagem gerada (fora do Windows não aplica):\n{out}")
+        self._live_after_apply()
 
     # ——— persistência
     def _to_dict(self, with_recents=True):
@@ -1626,12 +2596,18 @@ class MainWindow(QMainWindow):
              "monitors": {k: asdict(v) for k, v in self.cfgs.items()}}
         # números sempre como float (50 vs 50.0 mudaria o snapshot e travaria o desfazer)
         d["span_adj"] = {k: asdict(a) for k, a in self.span_adj.items() if not a.is_default()}
-        for c in [d["span"], *d["monitors"].values(), *d["span_adj"].values()]:
+        d["span_physical"] = self.span_physical
+        d["physical"] = {k: asdict(v) for k, v in self.phys.items()}
+        for c in [d["span"], *d["monitors"].values(), *d["span_adj"].values(), *d["physical"].values()]:
             for k, v in c.items():
                 if isinstance(v, int) and not isinstance(v, bool):
                     c[k] = float(v)
         if with_recents:
             d["recents"] = self.recents
+            d["span_lock"] = self.span_lock
+            d["live_on"] = self.live_on
+            d["live_fps"] = self.live_fps
+            d["live_pause_full"] = self.live_pause_full
         return d
 
     def _from_dict(self, d: dict, with_recents=True):
@@ -1644,10 +2620,19 @@ class MainWindow(QMainWindow):
                      if isinstance(mons, dict) else {})
         for m in self.monitors:
             self.cfgs.setdefault(m.device, WallCfg())
+        self.span_physical = d.get("span_physical", False) is True
+        ph = d.get("physical", {})
+        self.phys = ({k: PhysCfg.from_dict(v) for k, v in ph.items() if isinstance(k, str)}
+                     if isinstance(ph, dict) else {})
         adj = d.get("span_adj", {})
         self.span_adj = ({k: SpanAdj.from_dict(v) for k, v in adj.items() if isinstance(k, str)}
                          if isinstance(adj, dict) else {})
         if with_recents:
+            self.span_lock = d.get("span_lock", False) is True
+            self.live_on = d.get("live_on", False) is True
+            fps = d.get("live_fps")
+            self.live_fps = fps if fps in animado.FPS_OPCOES else animado.FPS_PADRAO
+            self.live_pause_full = d.get("live_pause_full", True) is not False
             rec = d.get("recents", [])
             self.recents = [p for p in rec if isinstance(p, str)] if isinstance(rec, list) else []
 
@@ -1684,8 +2669,13 @@ class MainWindow(QMainWindow):
         self._from_dict(json.loads(self.history[-1]), with_recents=False)
         self.btn_span.setChecked(self.span_mode)
         self.btn_ind.setChecked(not self.span_mode)
+        self.btn_lock.setVisible(self.span_mode)
+        self.btn_lock.blockSignals(True)
+        self.btn_lock.setChecked(self.span_lock)
+        self.btn_lock.blockSignals(False)
         self.refresh_panel()
         self.canvas.update()
+        self._live_changed()
         self._restoring = False
         self._commit()   # grava o estado desfeito (o snapshot é igual ao último, não duplica o histórico)
 
@@ -1711,9 +2701,21 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._commit()
-        if getattr(self, "tray", None) is not None:
-            self.tray.hide()      # não deixa ícone fantasma na bandeja
+        tray = getattr(self, "tray", None)
+        if not self._quitting and self.live.running and tray is not None:
+            e.ignore()            # a animação continua rodando; "Sair" fica no ícone da bandeja
+            self.hide()
+            if not self._tray_avisou:
+                self._tray_avisou = True
+                tray.showMessage(APP_NAME, "A animação continua rodando. Clique com o botão direito "
+                                           "no ícone para pausar ou sair.",
+                                 QSystemTrayIcon.MessageIcon.Information, 5000)
+            return
+        self.live.stop()
+        if tray is not None:
+            tray.hide()           # não deixa ícone fantasma na bandeja
         super().closeEvent(e)
+        QApplication.quit()
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1731,10 +2733,26 @@ QPushButton#accent:hover {{ background: #409cff; }}
 QPushButton#accent:pressed {{ background: #0071e3; }}
 QPushButton#segL {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
 QPushButton#segR {{ border-top-left-radius: 0; border-bottom-left-radius: 0; }}
-QPushButton#segL:checked, QPushButton#segR:checked {{ background: {ACCENT}; color: white; font-weight: 600; }}
+QPushButton#segL:checked, QPushButton#segM:checked, QPushButton#segR:checked {{ background: {ACCENT}; color: white; font-weight: 600; }}
 QToolButton#mini {{ background: transparent; border: none; color: #98989f; padding: 0 4px; }}
 QToolButton#mini:hover {{ color: white; }}
-#panel {{ background: #232326; }}
+#panel {{ background: #232326; border-left: 1px solid #38383a; }}
+#pageScroll, #pageBody, QWidget#qt_scrollarea_viewport {{ background: #232326; border: none; }}
+QPushButton#segM {{ border-radius: 0; }}
+#lockNote {{ color: {ACCENT}; background: #0a2a4d; border-radius: 10px; padding: 8px 10px; font-size: 9pt; }}
+QSlider::groove:horizontal:disabled {{ background: #38383a; }}
+QSlider::sub-page:horizontal:disabled {{ background: #55555a; }}
+QSlider::handle:horizontal:disabled {{ background: #6e6e73; }}
+QDoubleSpinBox:disabled {{ color: #636366; background: #262629; border-color: #38383a; }}
+#rowLabel:disabled {{ color: #636366; }}
+QCheckBox:disabled {{ color: #636366; }}
+QToolButton#mini:disabled {{ color: #48484a; }}
+#toolbar QPushButton {{ padding: 6px 11px; }}
+#toolbar QPushButton[iconOnly="true"] {{ padding: 6px 9px; }}
+QPushButton#screenBtn:checked {{ background: {ACCENT}; color: white; font-weight: 600; }}
+#warnNote {{ color: #ffcc66; background: #3a2e10; border-radius: 10px; padding: 8px 10px; font-size: 9pt; }}
+QPushButton#lock:checked {{ background: {ACCENT}; color: white; font-weight: 600; }}
+QSlider {{ background: transparent; }}
 #panelScroll {{ border: none; border-left: 1px solid #38383a; background: #232326; }}
 #panelTitle {{ font-size: 13pt; font-weight: 700; color: white; }}
 #muted {{ color: #98989f; font-size: 9pt; }}
@@ -1785,9 +2803,11 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(app_icon())
+    app.setQuitOnLastWindowClosed(False)   # a animação vive nas janelas de fundo e na bandeja
     app.setStyleSheet(STYLE)
     w = MainWindow()
-    w.show()
+    if not ("--bandeja" in sys.argv and w.tray is not None and w.live_on):
+        w.show()           # com --bandeja e animação salva, fica só na bandeja
     sys.exit(app.exec())
 
 

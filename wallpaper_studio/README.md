@@ -30,6 +30,7 @@ e deixa ajustar cada uma separadamente (ou uma imagem estendida em todas).
 | Perfis | Salvar/Abrir perfil (.json) — ex.: "trabalho", "jogo" |
 | Desfazer | Ctrl+Z (até 100 passos) |
 | Aplicar | **Aplicar no Windows** (Ctrl+Enter) |
+| Animado | vídeo/GIF como papel de parede (veja abaixo) |
 
 ### Atalhos na área das telas
 
@@ -38,6 +39,32 @@ e deixa ajustar cada uma separadamente (ou uma imagem estendida em todas).
 - **Shift + arrastar** → perspectiva
 - **Setas** → ajuste fino (Shift = 10×) · **+ / −** → escala · **R** → restaurar · **Tab** → próxima tela
 - **Duplo clique** ou **arrastar uma imagem do Explorer** em cima da tela → trocar imagem
+
+## Wallpaper animado (vídeo e GIF)
+
+Escolha um **vídeo** (MP4, WebM, MKV, MOV, AVI, WMV) ou um **GIF animado** em **Imagem ou vídeo…**, em uma tela
+ou no modo **Estendido**, e clique em **Aplicar no Windows**. O app:
+
+1. grava o papel de parede estático de sempre, usando o **primeiro quadro** do vídeo (é o que aparece se o app fechar);
+2. cria uma janela sem borda por tela, **atrás dos ícones** da área de trabalho, e toca o vídeo nela, em loop e **sem som**.
+
+Tudo do editor continua valendo na animação: modos (preencher, ajustar…), escala, posição, rotação,
+perspectiva, **Travar tela** e o ajuste só de uma tela no Estendido.
+
+| Botão **Animado** | O que faz |
+|---|---|
+| Iniciar / Parar animação | liga e desliga a animação |
+| Pausar / Retomar | pausa sem parar (o ícone da bandeja também tem) |
+| Pausar com jogo em tela cheia | liga por padrão: a animação pausa sozinha com jogo/app em tela cheia e volta quando sair |
+| Quadros por segundo | 15, 24, 30 (padrão) ou 60 |
+| Iniciar com o Windows | só no `.exe`; abre direto na bandeja (`--bandeja`) |
+
+Com a animação rodando, **fechar a janela não encerra o app**: ele fica no ícone da bandeja (perto do relógio).
+Para sair de verdade, use **Sair** no menu desse ícone.
+
+Dicas e limites: use vídeos até 1440p (4K pesa); o papel animado não aparece na tela de bloqueio; o Windows
+não toca vídeo como papel de parede sozinho, por isso o app precisa ficar aberto na bandeja.
+O decodificador é o do Qt (FFmpeg embutido), então o `.exe` fica maior.
 
 ## Como o "Aplicar" funciona
 
